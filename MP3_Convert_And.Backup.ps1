@@ -1,9 +1,12 @@
 # Настройки путей
 $SourcePath = "M:\Music"  # Замените на путь к вашей библиотеке
-$DestinationPath = "E:\MP3_MUSIC_LIBRARY"  # Замените на путь назначения
+$DestinationPath = "E:\BACKITUP D\MP3_MUSIC_LIBRARY"  # Замените на путь назначения
+
+# Опция отображения вывода ffmpeg (измените на $true для отображения вывода)
+$ShowFFmpegOutput = $false  # Установите $true, чтобы видеть вывод ffmpeg
 
 # Список аудиоформатов для конвертации (без потерь)
-$LosslessFormats = @(".flac", ".wav", ".aiff", ".aif", ".ape", ".wv", ".tta",".dsd",".m4a")
+$LosslessFormats = @(".flac", ".wav", ".aiff", ".aif", ".ape", ".wv", ".tta", ".m4a", ".dff",".dsf")
 
 # Список аудиоформатов для копирования (с потерями и другие)
 $AudioFormats = @(".mp3", ".wma", ".aac", ".mp4", ".ogg", ".opus")
@@ -69,8 +72,9 @@ function Convert-ToMP3 {
     )
     
     try {
-        # Проверка существования исходного файла
-        if (!(Test-Path $InputFile)) {
+        # Проверка существования исходного файла с учетом специальных символов
+        $Item = Get-Item -LiteralPath $InputFile -ErrorAction SilentlyContinue
+        if ($null -eq $Item -or -not $Item.Exists) {
             Write-Host "  Исходный файл не найден: $InputFile" -ForegroundColor Red
             return $false
         }
@@ -90,25 +94,59 @@ function Convert-ToMP3 {
         Write-Host "  Конвертация в MP3..." -ForegroundColor Cyan
         
         # Конвертация с использованием ffmpeg
-        $processInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $processInfo.FileName = "ffmpeg"
-        $processInfo.Arguments = "-n -i `"$InputFile`" -b:a 320k 0 -map_metadata 0 -id3v2_version 3 `"$OutputFile`""
-        $processInfo.UseShellExecute = $false
-        $processInfo.RedirectStandardOutput = $true
-        $processInfo.RedirectStandardError = $true
-        $processInfo.CreateNoWindow = $true
+        # Экранирование кавычек в путях
+        $EscapedInputFile = $InputFile -replace '"', '""'
+        $EscapedOutputFile = $OutputFile -replace '"', '""'
         
-        $process = New-Object System.Diagnostics.Process
-        $process.StartInfo = $processInfo
-        $process.Start() | Out-Null
-        $process.WaitForExit()
-        
-        if ($process.ExitCode -eq 0) {
-            return $true
+        if ($ShowFFmpegOutput) {
+            # Режим с отображением вывода
+            Write-Host "  Запуск ffmpeg с аргументами: -n -i `"$EscapedInputFile`" -b:a 320k -map_metadata 0 -id3v2_version 3 `"$EscapedOutputFile`"" -ForegroundColor Gray
+            
+            $process = Start-Process -FilePath "ffmpeg" -ArgumentList "-n", "-i", $EscapedInputFile, "-b:a", "320k", "-map_metadata", "0", "-id3v2_version", "3", $EscapedOutputFile -NoNewWindow -Wait -PassThru
+            
+            if ($process.ExitCode -eq 0) {
+                return $true
+            }
+            else {
+                Write-Host "  FFmpeg вернул код ошибки: $($process.ExitCode)" -ForegroundColor Red
+                return $false
+            }
         }
         else {
-            Write-Host "  FFmpeg вернул код ошибки: $($process.ExitCode)" -ForegroundColor Red
-            return $false
+            # Режим без вывода - используем асинхронное чтение
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = "ffmpeg"
+            $psi.Arguments = "-n -i `"$EscapedInputFile`" -b:a 320k -map_metadata 0 -id3v2_version 3 `"$EscapedOutputFile`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            
+            $process = [System.Diagnostics.Process]::Start($psi)
+            
+            # Асинхронное чтение потоков для предотвращения блокировки
+            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+            $stderrTask = $process.StandardError.ReadToEndAsync()
+            
+            $process.WaitForExit()
+            
+            # Ожидание завершения чтения потоков
+            $stdout = $stdoutTask.Result
+            $stderr = $stderrTask.Result
+            
+            # Отображаем вывод при ошибке
+            if ($process.ExitCode -ne 0) {
+                Write-Host "  Вывод ffmpeg (stdout): $stdout" -ForegroundColor Red
+                Write-Host "  Вывод ffmpeg (stderr): $stderr" -ForegroundColor Red
+            }
+            
+            if ($process.ExitCode -eq 0) {
+                return $true
+            }
+            else {
+                Write-Host "  FFmpeg вернул код ошибки: $($process.ExitCode)" -ForegroundColor Red
+                return $false
+            }
         }
     }
     catch {
@@ -146,12 +184,13 @@ function Copy-FileWithStructure {
             New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
         }
         
-        # Копирование файла
-        Copy-Item -Path $SourceFile.FullName -Destination $DestinationFile -Force
+        # Копирование файла с использованием LiteralPath для избежания проблем со спецсимволами
+        Copy-Item -LiteralPath $SourceFile.FullName -Destination $DestinationFile -Force
         return $true
     }
     catch {
         Write-Host "  Подробная ошибка копирования: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  Исходный файл: $($SourceFile.FullName)" -ForegroundColor Red
         return $false
     }
 }
@@ -159,9 +198,15 @@ function Copy-FileWithStructure {
 # Проверка наличия ffmpeg
 Write-Host "Проверка наличия FFmpeg..." -ForegroundColor Yellow
 try {
-    $ffmpegVersion = & ffmpeg -version 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    $ffmpegTest = Start-Process -FilePath "ffmpeg" -ArgumentList "-version" -NoNewWindow -Wait -PassThru
+    if ($ffmpegTest.ExitCode -eq 0) {
         Write-Host "FFmpeg найден и доступен" -ForegroundColor Green
+        if ($ShowFFmpegOutput) {
+            Write-Host "Режим отображения вывода ffmpeg: ВКЛЮЧЕН" -ForegroundColor Cyan
+        }
+        else {
+            Write-Host "Режим отображения вывода ffmpeg: ВЫКЛЮЧЕН" -ForegroundColor Gray
+        }
     }
     else {
         Write-Host "FFmpeg не найден! Установите FFmpeg и добавьте в PATH" -ForegroundColor Red
@@ -172,6 +217,7 @@ catch {
     Write-Host "FFmpeg не найден! Установите FFmpeg и добавьте в PATH" -ForegroundColor Red
     exit 1
 }
+Write-Host "`nСовет: Чтобы переключить отображение вывода ffmpeg, установите переменную `$ShowFFmpegOutput" -ForegroundColor Gray
 
 # Основной процесс обработки
 Write-Host "Начало обработки музыкальной библиотеки..." -ForegroundColor Green
